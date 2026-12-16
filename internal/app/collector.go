@@ -68,6 +68,7 @@ func BuildCollector(ctx context.Context, cfg *config.Config) (*CollectorApp, err
 	}
 
 	priceCatalog := pricing.NewCatalog()
+	priceCatalog.SetRegion(pricing.Region(cfg.Pricing.Region))
 	// Collector reads pricing from the Redis warm cache populated by the api
 	// process — Source=nil means "never hit models.dev from here".
 	priceRefresher := &pricing.Refresher{

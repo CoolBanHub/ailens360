@@ -235,7 +235,7 @@ Redis Stream "ailens360:traces"
 
 **核心指标分类**：
 
-- **Token**：input / output / cached_input / cache_creation_input / reasoning / total，按 `internal/pricing` 价格表计算成本
+- **Token**：input / output / cached_input / cache_creation_input / reasoning / total，按 `internal/pricing` 价格表计算成本（价格取自 models.dev 中各厂商官网的定价，见「Token 与成本」）
 - **延迟**：ttfb / **ttft** / latency / gen_duration
 - **吞吐**：tps（tokens/sec）、bytes_streamed
 - **质量**：finish_reason 分布、错误率、stream_status（completed / aborted / errored / stalled）
@@ -280,7 +280,7 @@ Redis Stream "ailens360:traces"
 
 **额外职责**：
 
-- **pricing.Refresher**：定期从 models.dev 拉价格表写到 Redis 暖缓存 `pricing:models.dev:v1`；collector 进程从此 key 读
+- **pricing.Refresher**：定期从 models.dev 拉价格表，只保留各厂商官网的定价（白名单 `firstParty`，见 `internal/pricing/pricing.go`），写到 Redis 暖缓存 `pricing:models.dev:v2`；collector 进程从此 key 读
 - **静态 UI 托管**：`frontend/dist` 由 SPA fallback handler 提供
 
 **规划中、尚未挂载**：`POST /api/traces/{id}/replay`、`WS /api/stream`、OTLP receiver。
@@ -539,6 +539,15 @@ PG `traces` 表**完全不存 body 字节**，只保留 body 在对象存储中�
 | `reasoning_tokens` | INTEGER | thinking / reasoning token（OpenAI o-series、Gemini thoughts） |
 | `tokens_estimated` | BOOLEAN | true = 由本地 tokenizer 估算（上游未给 usage） |
 | `cost_usd` | DOUBLE PRECISION | `input·r_in + cached·r_cr + cache_creation·r_cw + output·r_out`，超 tier 阈值时整组费率切到 tier |
+
+**价格来源与选取**：价格表只收录 models.dev 里厂商自己发布的定价（白名单 `firstParty`，在 `internal/pricing/pricing.go`）。OpenRouter、硅基流动这类聚合平台，Bedrock / Vertex 这类云市场，以及 coding / token 套餐都不取；阿里云百炼、火山方舟这类平台转售的别家模型，只在请求确实打到该平台时才用它的价格。同一个模型有多家厂商销售时各留一份，互不覆盖。
+
+计算一次 LLM 调用的成本时：
+
+1. 请求的上游地址是某家厂商的官网域名 → 用那家的价格，包括它在平台上转售的模型（这就是该平台实际收的钱）。
+2. 其他情况（经中转、域名不认识、该家价目表里没有这个模型）→ 用模型厂家的官网价。厂家同时发布国内站和国际站两份价格时，取 `AILENS360_PRICING_REGION` 指定的一份（默认 `cn`），只有一份时直接用它。
+
+两种情况查不到价，成本记 0：models.dev 里没有该厂商的官网条目（如腾讯混元、百度文心），或厂商已把该模型从自己的价目表里下架（如 `gpt-5`、`deepseek-chat`）。经 `POST /api/ingest/spans` 直接上报的 span 不走这套计价，用客户端填的 `cost_usd`。
 
 #### 延迟与吞吐
 

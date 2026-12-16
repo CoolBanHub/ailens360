@@ -64,7 +64,9 @@ func (t *Transformer) Transform(ev *stream.Event) *repo.Trace {
 	if ev.TotalTokens == 0 {
 		ev.TotalTokens = ev.InputTokens + ev.OutputTokens
 	}
-	cost := t.pricing.Cost(ev.Model, pricing.TokenUsage{
+	// The upstream URL decides which vendor's official price list applies;
+	// without it (no RequestPath) the model maker's list price is used.
+	cost := t.pricing.CostAt(ev.RequestPath, ev.Model, pricing.TokenUsage{
 		Input:         ev.InputTokens,
 		Output:        ev.OutputTokens,
 		CachedInput:   ev.CachedInputTokens,

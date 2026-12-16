@@ -46,6 +46,10 @@ type PricingConfig struct {
 	RefreshInterval time.Duration `yaml:"refresh_interval"`
 	// Disable disables remote refresh entirely (tests / air-gapped).
 	Disable bool `yaml:"disable"`
+	// Region picks which official price list applies to requests that did not
+	// go to the model vendor's own endpoint: "cn" (default) or "intl". See
+	// pricing.Catalog.CostAt.
+	Region string `yaml:"region"`
 }
 
 type AuthConfig struct {
@@ -271,6 +275,9 @@ func (c *Config) Defaults() {
 	if c.Pricing.RefreshInterval == 0 {
 		c.Pricing.RefreshInterval = pricing.DefaultRefreshInterval
 	}
+	if c.Pricing.Region == "" {
+		c.Pricing.Region = string(pricing.RegionCN)
+	}
 	if c.BodyStore.Bucket == "" {
 		c.BodyStore.Bucket = "ailens360-traces"
 	}
@@ -351,6 +358,11 @@ func (c *Config) Validate(role Role) error {
 		if c.Auth.JWTSecret == "" {
 			return errors.New("auth.jwt_secret is required for the api process (set AILENS360_JWT_SECRET); empty would break sessions across replicas")
 		}
+	}
+	// The proxy process never prices anything, so a bad region cannot hurt it.
+	if role != RoleProxy &&
+		c.Pricing.Region != string(pricing.RegionCN) && c.Pricing.Region != string(pricing.RegionIntl) {
+		return errors.New(`pricing.region must be "cn" or "intl" (set AILENS360_PRICING_REGION)`)
 	}
 	return nil
 }

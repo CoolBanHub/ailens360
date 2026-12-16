@@ -4,9 +4,95 @@
 package pricing
 
 import (
+	"maps"
+	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 )
+
+// Region names the two official price lists a vendor may publish: its
+// mainland-China one and its international one. models.dev files them as
+// separate providers (alibaba-cn / alibaba, zhipuai / zai, …); a vendor with a
+// single list is filed under whichever side that list is.
+type Region string
+
+const (
+	RegionCN   Region = "cn"
+	RegionIntl Region = "intl"
+)
+
+// vendor describes a first-party models.dev provider.
+type vendor struct {
+	region Region
+	// hosts are the vendor's official API hosts. A request sent to one is
+	// billed on that vendor's price list, whatever model it asks for there.
+	hosts []string
+	// own limits a platform that also resells other vendors' models to the
+	// model-id prefixes it makes itself. Empty means everything it lists is
+	// its own.
+	own []string
+}
+
+// firstParty is the allow-list of models.dev providers whose prices are the
+// vendor's own list prices. Everything else models.dev carries — aggregators
+// (OpenRouter, SiliconFlow), clouds (Bedrock, Vertex, Azure), subscription
+// plans (*-coding-plan, *-token-plan) — is skipped when the catalog is
+// loaded. To price another vendor, add it here; nothing else needs to change.
+var firstParty = map[string]vendor{
+	"openai":        {region: RegionIntl, hosts: []string{"api.openai.com"}},
+	"anthropic":     {region: RegionIntl, hosts: []string{"api.anthropic.com"}},
+	"google":        {region: RegionIntl, hosts: []string{"generativelanguage.googleapis.com"}},
+	"xai":           {region: RegionIntl, hosts: []string{"api.x.ai"}},
+	"mistral":       {region: RegionIntl, hosts: []string{"api.mistral.ai"}, own: []string{"codestral", "magistral", "ministral", "mistral", "voxtral"}},
+	"cohere":        {region: RegionIntl, hosts: []string{"api.cohere.ai", "api.cohere.com"}},
+	"perplexity":    {region: RegionIntl, hosts: []string{"api.perplexity.ai"}},
+	"meta":          {region: RegionIntl, hosts: []string{"api.meta.ai"}},
+	"inception":     {region: RegionIntl, hosts: []string{"api.inceptionlabs.ai"}},
+	"deepseek":      {region: RegionCN, hosts: []string{"api.deepseek.com"}},
+	"alibaba-cn":    {region: RegionCN, hosts: []string{"dashscope.aliyuncs.com"}, own: []string{"qwen"}},
+	"alibaba":       {region: RegionIntl, hosts: []string{"dashscope-intl.aliyuncs.com"}, own: []string{"qwen"}},
+	"moonshotai-cn": {region: RegionCN, hosts: []string{"api.moonshot.cn"}},
+	"moonshotai":    {region: RegionIntl, hosts: []string{"api.moonshot.ai"}},
+	"minimax-cn":    {region: RegionCN, hosts: []string{"api.minimax.cn"}, own: []string{"minimax"}},
+	"minimax":       {region: RegionIntl, hosts: []string{"api.minimax.io"}, own: []string{"minimax"}},
+	"zhipuai":       {region: RegionCN, hosts: []string{"open.bigmodel.cn"}},
+	"zai":           {region: RegionIntl, hosts: []string{"api.z.ai"}},
+	"volcengine":    {region: RegionCN, hosts: []string{"ark.cn-beijing.volces.com"}, own: []string{"doubao"}},
+	"byteplus":      {region: RegionIntl, hosts: []string{"ark.ap-southeast.bytepluses.com"}, own: []string{"dola", "seed"}},
+	"stepfun":       {region: RegionCN, hosts: []string{"api.stepfun.com"}},
+	"stepfun-ai":    {region: RegionIntl, hosts: []string{"api.stepfun.ai"}},
+	"xiaomi":        {region: RegionCN, hosts: []string{"api.xiaomimimo.com"}},
+	"bailing":       {region: RegionCN, hosts: []string{"api.ant-ling.com"}},
+	"longcat":       {region: RegionCN, hosts: []string{"api.longcat.chat"}},
+}
+
+// officialHosts maps an official API host to its vendor.
+var officialHosts = func() map[string]string {
+	m := make(map[string]string)
+	for id, v := range firstParty {
+		for _, h := range v.hosts {
+			m[h] = id
+		}
+	}
+	return m
+}()
+
+// makes reports whether the vendor makes the model itself, as opposed to
+// reselling it on its platform.
+func (v vendor) makes(modelID string) bool {
+	if len(v.own) == 0 {
+		return true
+	}
+	modelID = strings.ToLower(modelID)
+	for _, p := range v.own {
+		if strings.HasPrefix(modelID, p) {
+			return true
+		}
+	}
+	return false
+}
 
 // PricePerMTok holds USD price per 1M tokens. Zero values mean "not priced
 // separately" — callers should fall back to Input for missing CacheRead and
@@ -108,42 +194,102 @@ type TokenUsage struct {
 	ContextTokens int
 }
 
+// Table is one immutable snapshot of the price catalog.
+//
+//   - Providers maps a first-party vendor to the price list it publishes for
+//     its own platform: model id → price. A model sold by several vendors
+//     keeps one entry per vendor.
+//   - Makers maps, per region, a model id to the vendor that makes it. This
+//     is the index used when a request did not go to a vendor's official
+//     endpoint, so it only holds models the vendor makes itself — not the
+//     ones its platform resells.
+type Table struct {
+	Providers map[string]map[string]PricePerMTok
+	Makers    map[Region]map[string]string
+}
+
+// Size returns the number of priced vendor/model pairs.
+func (t *Table) Size() int {
+	n := 0
+	for _, models := range t.Providers {
+		n += len(models)
+	}
+	return n
+}
+
+// buildTable derives the maker index for prices keyed by first-party vendor.
+// Vendors absent from firstParty are treated as international makers of
+// everything they list. Providers are visited in id order so a model id two of
+// them claim in the same region always resolves to the same one.
+func buildTable(prices map[string]map[string]PricePerMTok) *Table {
+	t := &Table{
+		Providers: prices,
+		Makers:    map[Region]map[string]string{RegionCN: {}, RegionIntl: {}},
+	}
+	for _, id := range slices.Sorted(maps.Keys(prices)) {
+		v, ok := firstParty[id]
+		if !ok {
+			v = vendor{region: RegionIntl}
+		}
+		for mid := range prices[id] {
+			if _, taken := t.Makers[v.region][mid]; !taken && v.makes(mid) {
+				t.Makers[v.region][mid] = id
+			}
+		}
+	}
+	return t
+}
+
 // Catalog is the read side of the price table. Reads are lock-free via an
 // atomic pointer swap; the refresher replaces the table whole when it loads
 // new data. Unknown models return cost 0 — they do NOT crash the request.
 type Catalog struct {
-	// table is *map[string]PricePerMTok. Always non-nil after construction.
-	table atomic.Pointer[map[string]PricePerMTok]
+	// table is *Table. Always non-nil after construction.
+	table atomic.Pointer[Table]
+	// region is the list used for requests that did not hit a vendor's
+	// official host. See SetRegion.
+	region atomic.Pointer[Region]
 }
 
 // NewCatalog returns a catalog pre-loaded with the minimal seed prices. It is
 // safe to use directly (in tests, or before the first refresher fetch).
 func NewCatalog() *Catalog {
 	c := &Catalog{}
-	c.Replace(seedPrices())
+	c.Replace(seedTable())
+	c.SetRegion(RegionCN)
 	return c
 }
 
+// SetRegion selects the official price list used for requests whose model
+// maker publishes both a mainland-China and an international one — see
+// CostAt. Anything but RegionIntl means RegionCN.
+func (c *Catalog) SetRegion(r Region) {
+	if r != RegionIntl {
+		r = RegionCN
+	}
+	c.region.Store(&r)
+}
+
 // Replace swaps the entire price table atomically. The refresher calls this
-// after fetching from models.dev. Callers must not mutate the map afterwards.
-func (c *Catalog) Replace(m map[string]PricePerMTok) {
-	if m == nil {
-		m = map[string]PricePerMTok{}
+// after fetching from models.dev. Callers must not mutate the table afterwards.
+func (c *Catalog) Replace(t *Table) {
+	if t == nil {
+		t = &Table{}
 	}
-	c.table.Store(&m)
+	c.table.Store(t)
 }
 
-// Size returns the number of priced models — useful for logging post-refresh.
+// Size returns the number of priced vendor/model pairs — useful for logging
+// post-refresh.
 func (c *Catalog) Size() int {
-	p := c.table.Load()
-	if p == nil {
-		return 0
+	if t := c.table.Load(); t != nil {
+		return t.Size()
 	}
-	return len(*p)
+	return 0
 }
 
-// Cost returns the USD cost of a request. The four token categories on
-// TokenUsage are disjoint and each multiplies its own rate — no subtraction,
+// Cost returns the USD cost of a request to model. The four token categories
+// on TokenUsage are disjoint and each multiplies its own rate — no subtraction,
 // no provider branching:
 //
 //	billed = Input         * input
@@ -151,12 +297,27 @@ func (c *Catalog) Size() int {
 //	       + CacheCreation * cache_write    (falls back to input rate when unpriced)
 //	       + Output        * output
 //
-// Unknown models return 0.
+// Unknown models return 0. Without the request's upstream URL the model
+// maker's official price is used; pass the URL to CostAt when it is known.
 func (c *Catalog) Cost(model string, u TokenUsage) float64 {
+	return c.CostAt("", model, u)
+}
+
+// CostAt is Cost with the request's upstream URL — the absolute URL the
+// request was sent to, "" when unknown. It decides which official price list
+// applies:
+//
+//  1. The request hit a vendor's official API host → that vendor's list. It
+//     is what that platform charges, including for models it only resells.
+//  2. Otherwise — a relay, an unrecognized host, or a model the vendor does
+//     not list — the maker's own list: the configured region's (SetRegion)
+//     when the vendor publishes both a China and an international one, else
+//     whichever it has.
+func (c *Catalog) CostAt(requestURL, model string, u TokenUsage) float64 {
 	if model == "" {
 		return 0
 	}
-	raw, ok := c.lookup(model)
+	raw, ok := c.lookup(requestURL, model)
 	if !ok {
 		return 0
 	}
@@ -193,57 +354,117 @@ func (c *Catalog) LegacyCost(model string, input, output int) float64 {
 	return c.Cost(model, TokenUsage{Input: input, Output: output})
 }
 
-func (c *Catalog) lookup(model string) (PricePerMTok, bool) {
-	p := c.table.Load()
-	if p == nil {
+// lookup resolves the price for model in the resolution order documented on
+// CostAt. requestURL may be empty.
+func (c *Catalog) lookup(requestURL, model string) (PricePerMTok, bool) {
+	t := c.table.Load()
+	if t == nil {
 		return PricePerMTok{}, false
 	}
-	table := *p
-	if v, ok := table[model]; ok {
-		return v, true
-	}
-	// fuzzy: longest-prefix. Catalogs from models.dev contain dated suffixes
-	// (claude-3-5-sonnet-20241022); requests rarely include the date.
-	var (
-		best    PricePerMTok
-		bestKey string
-	)
-	for k, v := range table {
-		if strings.HasPrefix(model, k) && len(k) > len(bestKey) {
-			best, bestKey = v, k
+	if v, ok := officialHosts[hostOf(requestURL)]; ok {
+		if _, p, ok := matchKey(t.Providers[v], model); ok {
+			return p, true
 		}
 	}
-	if bestKey != "" {
-		return best, true
+	preferred, other := RegionCN, RegionIntl
+	if r := c.region.Load(); r != nil && *r == RegionIntl {
+		preferred, other = RegionIntl, RegionCN
 	}
-	// Also try the reverse: request is a prefix of a catalog key. This covers
-	// the case where the upstream returns the short alias (gpt-4o) but the
-	// catalog only has the dated variants.
-	for k, v := range table {
-		if strings.HasPrefix(k, model) && len(model) > 0 {
-			if len(k) > len(bestKey) {
-				best, bestKey = v, k
-			}
+	for _, region := range []Region{preferred, other} {
+		if id, v, ok := matchKey(t.Makers[region], model); ok {
+			return t.Providers[v][id], true
 		}
 	}
-	if bestKey == "" {
-		return PricePerMTok{}, false
-	}
-	return best, true
+	return PricePerMTok{}, false
 }
 
-// seedPrices is the fallback table used before the refresher succeeds. Keep
-// it small — it only needs to cover the most common models so dev/test
-// environments without network access still get plausible costs.
-func seedPrices() map[string]PricePerMTok {
-	return map[string]PricePerMTok{
-		"gpt-5":             {Input: 2.50, Output: 10.00},
-		"gpt-4o":            {Input: 2.50, Output: 10.00},
-		"gpt-4o-mini":       {Input: 0.15, Output: 0.60},
-		"claude-3-5-sonnet": {Input: 3.00, Output: 15.00, CacheRead: 0.30, CacheWrite: 3.75},
-		"claude-3-5-haiku":  {Input: 0.80, Output: 4.00, CacheRead: 0.08, CacheWrite: 1.00},
-		"claude-3-opus":     {Input: 15.00, Output: 75.00, CacheRead: 1.50, CacheWrite: 18.75},
-		"gemini-1.5-pro":    {Input: 1.25, Output: 5.00},
-		"gemini-1.5-flash":  {Input: 0.075, Output: 0.30},
+// dateSuffix matches what vendors append to a dated snapshot:
+// -YYYY-MM-DD, -YYYYMMDD or -YYMM.
+var dateSuffix = regexp.MustCompile(`^-(?:\d{4}-\d{2}-\d{2}|\d{4,8})$`)
+
+// matchKey finds the entry that prices the requested model name within one
+// vendor's price list m (the maker index is searched the same way; its values
+// are vendor ids). Matching order, stopping at the first hit:
+//
+//   - the exact id;
+//   - the longest listed id the request extends — a dated snapshot such as
+//     gpt-4o-mini-2024-07-18 prices as gpt-4o-mini;
+//   - when the list only carries dated snapshots of the bare name, the latest
+//     of those.
+//
+// Each step is also tried without a leading vendor segment, which is how
+// relays pass the id (openai/gpt-4o). The fuzzy steps never cross into a
+// differently named sibling: gpt-5 must not pick up gpt-5-nano's price.
+func matchKey[V any](m map[string]V, model string) (string, V, bool) {
+	var zero V
+	names := []string{model}
+	if i := strings.LastIndexByte(model, '/'); i >= 0 && i < len(model)-1 {
+		names = append(names, model[i+1:])
 	}
+	for _, name := range names {
+		if v, ok := m[name]; ok {
+			return name, v, true
+		}
+	}
+	for _, name := range names {
+		// Two listed ids of equal length cannot both be prefixes of the same
+		// name, so the longest one is a unique winner.
+		best := ""
+		for k := range m {
+			if len(k) > len(best) && strings.HasPrefix(name, k) {
+				best = k
+			}
+		}
+		if best != "" {
+			return best, m[best], true
+		}
+	}
+	for _, name := range names {
+		best := ""
+		for k := range m {
+			if strings.HasPrefix(k, name) && dateSuffix.MatchString(k[len(name):]) &&
+				(len(k) > len(best) || (len(k) == len(best) && k > best)) {
+				// Longer wins; among equals the greatest is the latest date.
+				best = k
+			}
+		}
+		if best != "" {
+			return best, m[best], true
+		}
+	}
+	return "", zero, false
+}
+
+// hostOf returns the lowercase host of an absolute upstream URL, or "".
+func hostOf(requestURL string) string {
+	if requestURL == "" {
+		return ""
+	}
+	u, err := url.Parse(requestURL)
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+// seedTable is the fallback used before the refresher succeeds. Keep it small
+// — it only needs to cover the most common models so dev/test environments
+// without network access still get plausible costs.
+func seedTable() *Table {
+	return buildTable(map[string]map[string]PricePerMTok{
+		"openai": {
+			"gpt-5":       {Input: 2.50, Output: 10.00},
+			"gpt-4o":      {Input: 2.50, Output: 10.00},
+			"gpt-4o-mini": {Input: 0.15, Output: 0.60},
+		},
+		"anthropic": {
+			"claude-3-5-sonnet": {Input: 3.00, Output: 15.00, CacheRead: 0.30, CacheWrite: 3.75},
+			"claude-3-5-haiku":  {Input: 0.80, Output: 4.00, CacheRead: 0.08, CacheWrite: 1.00},
+			"claude-3-opus":     {Input: 15.00, Output: 75.00, CacheRead: 1.50, CacheWrite: 18.75},
+		},
+		"google": {
+			"gemini-1.5-pro":   {Input: 1.25, Output: 5.00},
+			"gemini-1.5-flash": {Input: 0.075, Output: 0.30},
+		},
+	})
 }

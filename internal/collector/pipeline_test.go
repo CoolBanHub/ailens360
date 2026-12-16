@@ -2,6 +2,7 @@ package collector
 
 import (
 	"log/slog"
+	"math"
 	"testing"
 	"time"
 
@@ -94,4 +95,46 @@ func TestTransformerDefaultsToLegacyLLMSpan(t *testing.T) {
 	if tr.TraceID != "tr_legacy" {
 		t.Fatalf("logic trace = %q", tr.TraceID)
 	}
+}
+
+func TestTransformerPricesByUpstreamHost(t *testing.T) {
+	// Alibaba Model Studio resells Kimi at its own price; Moonshot's list is
+	// the maker's. The same model name must be billed differently depending
+	// on where the request actually went.
+	table, err := pricing.ParseModelsDev([]byte(`{
+		"alibaba-cn": {"models": {"kimi-k3": {"cost": {"input": 9, "output": 9}}}},
+		"moonshotai-cn": {"models": {"kimi-k3": {"cost": {"input": 2, "output": 14}}}}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := pricing.NewCatalog()
+	cat.Replace(table)
+	tx := NewTransformer(slog.Default(), cat, tokenizer.New())
+
+	run := func(upstream string) float64 {
+		ev := &stream.Event{
+			TraceID:      "tr_cost",
+			Model:        "kimi-k3",
+			ProjectID:    "prj_1",
+			Status:       "success",
+			InputTokens:  1_000_000,
+			OutputTokens: 1_000_000,
+			RequestPath:  upstream,
+			Timeline:     stream.Timeline{RequestIn: time.Now(), ResponseOut: time.Now()},
+		}
+		return tx.Transform(ev).CostUSD
+	}
+	check := func(label, upstream string, want float64) {
+		t.Helper()
+		if got := run(upstream); math.Abs(got-want) > 1e-9 {
+			t.Fatalf("%s: cost = %v want %v", label, got, want)
+		}
+	}
+	check("moonshot host", "https://api.moonshot.cn/v1/chat/completions", 2+14)
+	check("alibaba host", "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", 9+9)
+	// No upstream URL (SDK-reported span) or an unrecognized host (relay):
+	// the maker's own list price.
+	check("no url", "", 2+14)
+	check("relay", "https://relay.example.com/v1/chat/completions", 2+14)
 }

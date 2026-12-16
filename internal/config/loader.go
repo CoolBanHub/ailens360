@@ -136,6 +136,7 @@ func applyEnv(c *Config) error {
 
 	// Pricing
 	setString(&c.Pricing.SourceURL, "AILENS360_PRICING_SOURCE_URL")
+	setString(&c.Pricing.Region, "AILENS360_PRICING_REGION")
 	if err := setDuration(&c.Pricing.RefreshInterval, "AILENS360_PRICING_REFRESH_INTERVAL"); err != nil {
 		return err
 	}

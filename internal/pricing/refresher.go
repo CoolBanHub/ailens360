@@ -2,7 +2,6 @@ package pricing
 
 import (
 	"context"
-	"encoding/json"
 	"log/slog"
 	"sync"
 	"time"
@@ -16,9 +15,9 @@ import (
 const DefaultRefreshInterval = 12 * time.Hour
 
 // redisKey is the single key holding the serialized price table. Versioning
-// the key (`:v1`) lets us evolve PricePerMTok without poisoning peers running
-// older code.
-const redisKey = "pricing:models.dev:v1"
+// the key (`:v2`) lets us change the cached shape without poisoning peers
+// running older code.
+const redisKey = "pricing:models.dev:v2"
 
 // Refresher keeps a Catalog in sync with a remote Source. Lifecycle:
 //
@@ -99,10 +98,10 @@ func (r *Refresher) loadOnce(ctx context.Context, initial bool) {
 	if r.Redis != nil {
 		raw, err := r.Redis.Get(ctx, redisKey).Bytes()
 		if err == nil && len(raw) > 0 {
-			if table, perr := ParseModelsDev(raw); perr == nil && len(table) > 0 {
+			if table, perr := ParseModelsDev(raw); perr == nil && len(table.Providers) > 0 {
 				r.Catalog.Replace(table)
 				if initial {
-					r.Logger.Info("pricing: loaded from redis warm cache", "models", len(table))
+					r.Logger.Info("pricing: loaded from redis warm cache", "models", r.Catalog.Size())
 				}
 				// Even on a warm-cache hit we still want to refresh from upstream
 				// asynchronously so the warm copy doesn't drift indefinitely.
@@ -127,12 +126,12 @@ func (r *Refresher) loadOnce(ctx context.Context, initial bool) {
 		}
 		return
 	}
-	if len(table) == 0 {
-		r.Logger.Warn("pricing: source returned empty table; ignoring")
+	if len(table.Providers) == 0 {
+		r.Logger.Warn("pricing: source returned an empty table; ignoring")
 		return
 	}
 	r.Catalog.Replace(table)
-	r.Logger.Info("pricing: refreshed from upstream", "models", len(table))
+	r.Logger.Info("pricing: refreshed from upstream", "vendors", len(table.Providers), "models", r.Catalog.Size())
 
 	// 3. Write back to Redis with a TTL longer than the refresh interval so a
 	//    cold replica that boots between refreshes can still warm from it.
@@ -145,23 +144,15 @@ func (r *Refresher) loadOnce(ctx context.Context, initial bool) {
 }
 
 // fetchAndKeep calls Source.Fetch but also produces a JSON blob we can persist
-// to Redis. We re-marshal the flattened table rather than caching the raw
-// upstream body — Redis stays small (a few hundred KB vs multi-MB), and the
-// shape is stable across upstream schema tweaks.
-func fetchAndKeep(ctx context.Context, src Source) ([]byte, map[string]PricePerMTok, error) {
+// to Redis. We re-marshal only the vendors and prices that were kept rather
+// than caching the raw upstream body — Redis stays small (a few hundred KB vs
+// multi-MB), and the shape is the models.dev one ParseModelsDev reads back.
+func fetchAndKeep(ctx context.Context, src Source) ([]byte, *Table, error) {
 	table, err := src.Fetch(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	// Marshal as the flat shape ModelsDevSource emits — wrapped so ParseModelsDev
-	// can read it back. We use a single "_cache" provider key for the wrapper.
-	wrapped := map[string]modelsDevProvider{
-		"_cache": {Models: make(map[string]modelsDevModel, len(table))},
-	}
-	for k, v := range table {
-		wrapped["_cache"].Models[k] = modelsDevModel{Cost: &v}
-	}
-	raw, err := json.Marshal(wrapped)
+	raw, err := marshalCache(table)
 	if err != nil {
 		return nil, table, err
 	}

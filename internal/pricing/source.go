@@ -5,35 +5,34 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"time"
 )
 
 // DefaultModelsDevURL is the canonical models.dev catalog endpoint.
 const DefaultModelsDevURL = "https://models.dev/api.json"
 
-// Source is anything that can produce a flattened model_id → price table.
+// Source is anything that can produce a price Table.
 // Implementations should be safe to call concurrently from a single refresher
 // loop (one call at a time is fine).
 type Source interface {
-	Fetch(ctx context.Context) (map[string]PricePerMTok, error)
+	Fetch(ctx context.Context) (*Table, error)
 }
 
-// ModelsDevSource fetches https://models.dev/api.json and flattens it.
-// The upstream schema is:
+// ModelsDevSource fetches https://models.dev/api.json and keeps the
+// first-party vendors' price lists. The upstream schema is:
 //
 //	{
 //	  "<provider_id>": {
 //	    "models": {
-//	      "<model_id>": { "cost": { "input": ..., "output": ..., "cache_read": ..., "cache_write": ... } }
+//	      "<model_id>": { "cost": { "input": ..., "output": ..., "cache_read": ..., "cache_write": ..., "tiers": [...] } }
 //	    }
 //	  }
 //	}
 //
-// We key the flattened table by model_id only. If two providers ship the same
-// model id with different prices, the last one wins — deterministic because
-// Go's map iteration order is fine for "tie-break by load order", and the
-// likely cases (Anthropic/OpenAI proper) already use canonical ids.
+// See ParseModelsDev for which providers survive.
 type ModelsDevSource struct {
 	URL    string
 	Client *http.Client
@@ -63,7 +62,7 @@ type modelsDevProvider struct {
 	Models map[string]modelsDevModel `json:"models"`
 }
 
-func (s *ModelsDevSource) Fetch(ctx context.Context) (map[string]PricePerMTok, error) {
+func (s *ModelsDevSource) Fetch(ctx context.Context) (*Table, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL, nil)
 	if err != nil {
 		return nil, err
@@ -85,25 +84,49 @@ func (s *ModelsDevSource) Fetch(ctx context.Context) (map[string]PricePerMTok, e
 	return ParseModelsDev(raw)
 }
 
-// ParseModelsDev exposes the flattening logic for tests / Redis-warm path.
-func ParseModelsDev(raw []byte) (map[string]PricePerMTok, error) {
+// ParseModelsDev turns a models.dev document into a Table. Only the vendors
+// on the firstParty allow-list are kept, each under its own id — a model sold
+// by several of them keeps one price per vendor instead of the last one read
+// winning. The Redis warm copy is written in the same shape (marshalCache)
+// and read back through here.
+func ParseModelsDev(raw []byte) (*Table, error) {
 	var providers map[string]modelsDevProvider
 	if err := json.Unmarshal(raw, &providers); err != nil {
 		return nil, fmt.Errorf("decode models.dev: %w", err)
 	}
-	out := make(map[string]PricePerMTok, 1024)
-	for _, p := range providers {
+	prices := make(map[string]map[string]PricePerMTok, len(firstParty))
+	for _, id := range slices.Sorted(maps.Keys(providers)) {
+		if _, ok := firstParty[id]; !ok {
+			continue
+		}
+		p := providers[id]
+		list := make(map[string]PricePerMTok, len(p.Models))
 		for mid, m := range p.Models {
-			if m.Cost == nil {
-				continue
-			}
 			// Skip entries with no real pricing (free / unspecified). Lets the
-			// lookup fall through to seed/fuzzy match instead of returning 0.
-			if m.Cost.Input == 0 && m.Cost.Output == 0 {
+			// lookup report "unknown" instead of returning 0 for a known model.
+			if m.Cost == nil || (m.Cost.Input == 0 && m.Cost.Output == 0) {
 				continue
 			}
-			out[mid] = *m.Cost
+			list[mid] = *m.Cost
+		}
+		if len(list) > 0 {
+			prices[id] = list
 		}
 	}
-	return out, nil
+	return buildTable(prices), nil
+}
+
+// marshalCache encodes a Table back into the models.dev provider shape, so the
+// Redis warm copy goes through the same ParseModelsDev as the upstream body.
+// Only the kept vendors and their prices are written.
+func marshalCache(t *Table) ([]byte, error) {
+	out := make(map[string]modelsDevProvider, len(t.Providers))
+	for id, models := range t.Providers {
+		p := modelsDevProvider{Models: make(map[string]modelsDevModel, len(models))}
+		for mid, price := range models {
+			p.Models[mid] = modelsDevModel{Cost: &price}
+		}
+		out[id] = p
+	}
+	return json.Marshal(out)
 }
